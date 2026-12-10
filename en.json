@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Archived conversations",
+    "description": "Browse archived conversations and delete them permanently. The sidebar foot gains an \"Archived\" action beside Settings that lists every archived conversation, with a count and per-row Restore and Delete permanently controls. A conversation's \"...\" menu and right-click menu gain a final, red \"Delete conversation permanently\" row: it asks for confirmation, then removes the conversation's stored log from disk together with its archive, pin, Workspace-membership and search-index bookkeeping. Permanent deletion cannot be undone; shared attachments are kept, and a conversation that still runs a turn, job, subagent or reminder refuses deletion until that work stops. The installed dsh-archived-chats bundle offers a separate full management panel; this plugin stays a lightweight menu action plus list. Showing or hiding archived rows in the built-in list remains the Sidebar view option.",
+    "detail": "docs/DETAIL.md"
+  }
+}
