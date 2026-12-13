@@ -18,7 +18,9 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const NS = 'archivedSessionsManager'
-    const DELETE_ROUTE = '/plugins/dsh-archived-sessions-toolkit/delete'
+    const ROUTE_BASE = '/plugins/dsh-archived-sessions-toolkit'
+    const DELETE_ROUTE = ROUTE_BASE + '/delete'
+    const STATE_ROUTE = ROUTE_BASE + '/state'
     const DELETE_ICON_KEY = 'archived-sessions-manager.delete'
 
     const zh = {
@@ -219,13 +221,15 @@ window.__ModuleLoader__.load({
 
     /**
      * Project the archived conversation rows the Sidebar hides: catalog rows
-     * intersected with the Workspace registry's archive set.
+     * intersected with the Workspace registry's archive set, minus the ids this
+     * Host run already deleted (a still-live session keeps listing itself).
      */
-    function archivedRows(ids, byId, archivedSessionIds, t, now) {
+    function archivedRows(ids, byId, archivedSessionIds, t, now, deleted) {
       const archived = new Set(archivedSessionIds ?? [])
       const rows = []
       for (const id of ids ?? []) {
         if (!archived.has(id)) continue
+        if (deleted !== undefined && deleted.has(id)) continue
         const summary = byId[id]
         if (summary === undefined) continue
         if (summary.blank === true || summary.origin === 'subagent') continue
@@ -256,6 +260,18 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       const requests = createStore({ view: 'none', target: null, busy: false, error: null })
       const settle = (next) => { requests.set(next) }
+      /** Ids this Host run already deleted; a still-live session would otherwise keep listing itself. */
+      const tombstones = createStore(new Set())
+
+      const loadTombstones = async () => {
+        try {
+          const response = await fetch(STATE_ROUTE, { cache: 'no-store' })
+          if (!response.ok) return
+          const payload = await response.json()
+          if (Array.isArray(payload?.tombstones)) tombstones.set(new Set(payload.tombstones))
+        } catch { /* the Host route is unavailable; the local set still hides this page's deletions */ }
+      }
+      void loadTombstones()
 
       ctx.effect(() => {
         const tag = document.createElement('style')
@@ -274,7 +290,7 @@ window.__ModuleLoader__.load({
         try { ctx.contextMenus.notify(message, success) } catch { /* the action itself already succeeded */ }
       }
 
-      const openList = () => { settle({ view: 'list', target: null, busy: false, error: null }) }
+      const openList = () => { void loadTombstones(); settle({ view: 'list', target: null, busy: false, error: null }) }
       const openDelete = (target) => { settle({ view: 'delete', target, busy: false, error: null }) }
       const close = () => { settle({ view: 'none', target: null, busy: false, error: null }) }
 
@@ -307,9 +323,12 @@ window.__ModuleLoader__.load({
           return
         }
         close()
-        // The stored log is gone; refresh the Host-authoritative catalog so the
-        // row disappears without waiting for an unrelated reconnect.
-        try { await ctx.sessions.refresh() } catch { /* the next list refresh removes it */ }
+        // The stored log is gone. Do NOT refresh the catalog here: the Host keeps
+        // the conversation live in memory until DSH restarts, and a list refresh
+        // would list it again (as Ungrouped, since its Workspace slot is gone).
+        // The Host's `api-session/removed` event drops the row, and the tombstone
+        // set keeps this plugin's own list from showing the live ghost.
+        tombstones.set(new Set([...tombstones.getSnapshot(), target.id]))
         notify(text('toast.deleted', { title: target.title }), true)
         return payload
       }
@@ -319,7 +338,7 @@ window.__ModuleLoader__.load({
         id: 'archived-sessions-manager',
         order: 50,
         locale: NS,
-        inject: () => ({ openList }),
+        inject: () => ({ openList, tombstones }),
       }, ArchivedFooterButton))
 
       ctx.slots.inject('shell.overlay', () => ctx.slots.register({
@@ -327,7 +346,7 @@ window.__ModuleLoader__.load({
         id: 'archived-sessions-manager.overlay',
         order: 60,
         locale: NS,
-        inject: () => ({ requests, deleteSession, restoreSession, openDelete, close }),
+        inject: () => ({ requests, deleteSession, restoreSession, openDelete, close, tombstones }),
       }, ArchivedOverlay))
 
       ctx.effect(() => ctx.contextMenus.register({
@@ -357,12 +376,14 @@ window.__ModuleLoader__.load({
     }
 
     /** Sidebar-foot row: an icon, and while wide a label plus the archived count. */
-    function ArchivedFooterButton({ wide, useSessions, useWorkspaces, openList, t }) {
+    function ArchivedFooterButton({ wide, useSessions, useWorkspaces, openList, tombstones, t }) {
       const ids = useSessions(snapshot => snapshot.ids)
       const byId = useSessions(snapshot => snapshot.byId)
       const archivedSessionIds = useWorkspaces(snapshot => snapshot.archivedSessionIds)
+      const deleted = useStore(tombstones)
       let count = 0
       for (const id of archivedSessionIds ?? []) {
+        if (deleted.has(id)) continue
         if (ids.includes(id) && byId[id] !== undefined) count += 1
       }
       return h('button', {
@@ -379,12 +400,13 @@ window.__ModuleLoader__.load({
     }
 
     /** Frame-wide surface: the archived list, or one deletion confirmation. */
-    function ArchivedOverlay({ useSessions, useWorkspaces, requests, deleteSession, restoreSession, openDelete, close, t }) {
+    function ArchivedOverlay({ useSessions, useWorkspaces, requests, deleteSession, restoreSession, openDelete, close, tombstones, t }) {
       const state = useStore(requests)
       const ids = useSessions(snapshot => snapshot.ids)
       const byId = useSessions(snapshot => snapshot.byId)
       const phase = useSessions(snapshot => snapshot.phase)
       const archivedSessionIds = useWorkspaces(snapshot => snapshot.archivedSessionIds)
+      const deleted = useStore(tombstones)
 
       if (state.view === 'none') return null
 
@@ -410,7 +432,7 @@ window.__ModuleLoader__.load({
         state.error === null ? null : h('p', { className: 'asm-error', role: 'alert' }, state.error))
       }
 
-      const rows = archivedRows(ids, byId, archivedSessionIds, t, Date.now())
+      const rows = archivedRows(ids, byId, archivedSessionIds, t, Date.now(), deleted)
       const empty = phase !== 'pending' && rows.length === 0
       return h(Dialog, {
         title: t('list.title'),

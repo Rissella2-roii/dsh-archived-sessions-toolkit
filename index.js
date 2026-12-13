@@ -1,12 +1,13 @@
 /**
  * Host half of the archived-sessions-manager bundle.
  *
- * DSH has no session-deletion API, so this plugin owns the one out-of-band
- * operation the Web UI cannot perform itself: permanently deleting a
- * conversation's stored log. The Client half posts to one exact HTTP route on
- * this server, and this half removes the session-owned directory, clears the
- * Workspace registry's archive/pin/membership bookkeeping, drops the derived
- * projection checkpoint, and announces the removal so every open page updates.
+ * DSH has no session-deletion API and its session store keeps a conversation
+ * live in memory for the whole process once opened, so deleting only the stored
+ * log would leave the conversation listed as a live ghost (and, after the
+ * Workspace slot is gone, it would surface under Ungrouped). This plugin owns
+ * the out-of-band operation: it archives the conversation first so the Sidebar
+ * hides it even while that ghost exists, removes the stored artifacts, records
+ * a tombstone for the rest of the process, and announces the removal.
  *
  * Only Node built-ins are imported: a bundle cannot resolve Harness packages.
  */
@@ -14,8 +15,8 @@ import { lstat, readdir, realpath, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 
-/** Route the Client half posts one deletion request to. */
-const DELETE_ROUTE = '/plugins/dsh-archived-sessions-toolkit/delete'
+/** Route prefix the Client half posts deletions to. */
+const ROUTE_BASE = '/plugins/dsh-archived-sessions-toolkit'
 
 /** Largest accepted request body; a deletion request carries one id. */
 const MAX_BODY_BYTES = 4096
@@ -33,24 +34,47 @@ const SESSION_ARTIFACT = /^session(?:\.lock|(?:\.v\d+)?\.jsonl(?:\.zstd)?|\.migr
 export const inject = ['sessionPersistence', 'workspaceRegistry', 'sessions', 'agents', 'webServer']
 
 /**
- * Register the deletion route.
+ * Register the deletion and state routes, and prune bookkeeping left behind by
+ * an earlier deletion whose live ghost only ended with that process.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
  */
 export function apply(ctx) {
+  /** Conversations deleted during this Host run; the live store may still list them. */
+  const tombstones = new Set()
+
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
-    path: DELETE_ROUTE,
-    handler: async (req, res) => { await handle(ctx, req, res) },
+    path: `${ROUTE_BASE}/delete`,
+    handler: async (req, res) => { await handleDelete(ctx, tombstones, req, res) },
   }), 'archived-sessions-manager: delete route')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: `${ROUTE_BASE}/state`,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        respond(res, 405, { ok: false, error: 'method-not-allowed', message: 'GET only' })
+        return
+      }
+      respond(res, 200, { ok: true, tombstones: [...tombstones] })
+    },
+  }), 'archived-sessions-manager: state route')
+
+  ctx.effect(() => {
+    let stopped = false
+    void pruneBookkeeping(ctx, () => stopped)
+    return () => { stopped = true }
+  }, 'archived-sessions-manager: bookkeeping prune')
 }
 
 /**
  * Answer one deletion request.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
+ * @param {Set<string>} tombstones - ids deleted during this Host run.
  * @param {import('node:http').IncomingMessage} req - request.
  * @param {import('node:http').ServerResponse} res - response.
  */
-async function handle(ctx, req, res) {
+async function handleDelete(ctx, tombstones, req, res) {
   if (req.method !== 'POST') {
     respond(res, 405, { ok: false, error: 'method-not-allowed', message: 'POST only' })
     return
@@ -63,7 +87,7 @@ async function handle(ctx, req, res) {
     return
   }
   try {
-    respond(res, 200, await purge(ctx, request.sessionId))
+    respond(res, 200, await purge(ctx, tombstones, request.sessionId))
   } catch (error) {
     const status = typeof error?.status === 'number' ? error.status : 500
     respond(res, status, {
@@ -77,71 +101,79 @@ async function handle(ctx, req, res) {
 /**
  * Permanently delete one stored conversation.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
+ * @param {Set<string>} tombstones - ids deleted during this Host run.
  * @param {unknown} rawId - requested session id.
- * @returns {Promise<{ ok: true, deleted: boolean, sessionId: string }>} result after every artifact and bookkeeping write settled.
+ * @returns {Promise<{ ok: true, deleted: boolean, live: boolean, sessionId: string }>} result after every artifact and bookkeeping write settled.
  */
-async function purge(ctx, rawId) {
+async function purge(ctx, tombstones, rawId) {
   const sessionId = typeof rawId === 'string' ? rawId : ''
   if (!isSafeSessionId(sessionId)) throw fail('session-id-invalid', 'not a session id', 400)
 
-  // The same admission seam the Sidebar's archive action uses: a turn, running
-  // job, scheduled task, or subagent still owned by this conversation refuses
-  // the deletion instead of racing it.
-  const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
-  if (Array.isArray(activity) && activity.length > 0) {
-    throw fail('session-active', `conversation is still active (${activity.map(activityLabel).join(', ')})`, 409)
-  }
-  const agent = ctx.agents.get(sessionId)
-  if (agent !== undefined && agent.status !== 'idle') {
-    throw fail('session-active', 'conversation is still working', 409)
-  }
-
-  const directory = await sessionDirectory(ctx, sessionId)
-  if (directory === undefined) return { ok: true, deleted: false, sessionId }
-
-  await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 })
-  if (await lstat(directory).then(() => true, error => error.code !== 'ENOENT')) {
-    throw fail('session-delete-unconfirmed', `the stored log survived removal at "${directory}"`, 500)
-  }
-
-  // Bookkeeping: detach the Workspace slot, then leave the archive and pin sets.
-  // All three removals are existence-free, so they are safe once the log is gone.
-  for (const workspace of ctx.workspaceRegistry.list()) {
-    if (workspace.sessionIds.some(id => String(id) === sessionId)) {
-      await workspace.detachSession(sessionId)
-    }
-  }
-  await ctx.workspaceRegistry.unarchiveSession(sessionId)
-  await ctx.workspaceRegistry.unpinSession(sessionId)
-
-  await dropProjectionCheckpoint(sessionId)
-
-  // Allowlisted Host event: every open page drops the row without a restart.
-  ctx.emit('api-session/removed', sessionId)
-
-  return { ok: true, deleted: true, sessionId }
-}
-
-/**
- * Resolve and verify the session-owned directory holding this session's log.
- * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
- * @param {string} sessionId - stored session id.
- * @returns {Promise<string | undefined>} the real directory path, or undefined when nothing is stored.
- */
-async function sessionDirectory(ctx, sessionId) {
+  const live = ctx.sessions.get(sessionId) !== undefined
   let snapshot
   try {
     snapshot = await ctx.sessionPersistence.stat(sessionId)
   } catch (error) {
     throw fail('session-unreadable', `could not read the stored conversation: ${describe(error)}`, 500)
   }
-  // The persistence seam resolves `undefined` for a session that is not stored,
-  // which is also the state after an earlier successful deletion.
-  if (snapshot === undefined) return undefined
-  const location = snapshot?.location
-  if (location === undefined || typeof location.path !== 'string' || location.path === '') {
-    throw fail('session-location-unavailable', 'the stored conversation has no materialized log', 409)
+
+  // Refuse while the conversation still owns running work. An already-archived
+  // conversation skips the registry's own admission check, so ask the same seam
+  // directly; archiving below applies that check for a non-archived one.
+  const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+  if (Array.isArray(activity) && activity.length > 0) {
+    throw fail('session-active', `conversation is still active (${activity.map(activityLabel).join(', ')})`, 409)
   }
+
+  // Keep the archive mark: the conversation may still be live in this process,
+  // and an archived live row stays hidden by the Sidebar's default filter until
+  // the process ends. The mark is pruned on the next activation.
+  if (!ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
+    try {
+      await ctx.workspaceRegistry.archiveSession(sessionId)
+    } catch (error) {
+      throw fail('session-archive-refused', `could not archive the conversation before deleting it: ${describe(error)}`, 409)
+    }
+  }
+  await ctx.workspaceRegistry.unpinSession(sessionId)
+
+  let deleted = false
+  if (snapshot !== undefined) {
+    const directory = await sessionDirectory(sessionId, snapshot)
+    if (directory !== undefined) {
+      await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 })
+      if (await lstat(directory).then(() => true, error => error.code !== 'ENOENT')) {
+        throw fail('session-delete-unconfirmed', `the stored log survived removal at "${directory}"`, 500)
+      }
+      deleted = true
+    }
+  }
+
+  // A deleted conversation must not keep a Workspace slot; the archive mark is
+  // deliberate, so it is not cleared here.
+  for (const workspace of ctx.workspaceRegistry.list()) {
+    if (workspace.sessionIds.some(id => String(id) === sessionId)) {
+      await workspace.detachSession(sessionId)
+    }
+  }
+  await dropProjectionCheckpoint(sessionId)
+
+  tombstones.add(sessionId)
+  // Allowlisted Host event: every open page drops the row without a restart.
+  ctx.emit('api-session/removed', sessionId)
+
+  return { ok: true, deleted, live, sessionId }
+}
+
+/**
+ * Resolve and verify the session-owned directory holding this session's log.
+ * @param {string} sessionId - stored session id.
+ * @param {{ location?: { path?: string } }} snapshot - backend snapshot for the session.
+ * @returns {Promise<string | undefined>} the real directory path, or undefined when nothing is stored.
+ */
+async function sessionDirectory(sessionId, snapshot) {
+  const location = snapshot.location
+  if (location === undefined || typeof location.path !== 'string' || location.path === '') return undefined
   const log = normalize(location.path)
   if (!isAbsolute(log)) throw fail('session-location-unsafe', 'the stored log path is not absolute', 409)
   const directory = dirname(log)
@@ -163,13 +195,17 @@ async function sessionDirectory(ctx, sessionId) {
   if (foreign.length > 0) {
     throw fail('session-location-unsafe', `the session directory holds unexpected files: ${foreign.join(', ')}`, 409)
   }
+  // The directory name is the escaped session id; require a single segment that
+  // still belongs to this session rather than trusting the raw id.
+  if (basename(directory) === '' || basename(directory) === sessionId) return realpath(directory)
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(basename(directory))) {
+    throw fail('session-location-unsafe', `the session directory name is not a session id: ${basename(directory)}`, 409)
+  }
   return realpath(directory)
 }
 
 /**
  * Remove the derived projection checkpoint for one conversation, best effort.
- * The cache is a storage-domain record with no public delete API, so this only
- * removes the JSON artifact the shipped backend keeps for it.
  * @param {string} sessionId - stored session id.
  * @returns {Promise<void>} settles even when the checkpoint is absent or unreadable.
  */
@@ -177,6 +213,37 @@ async function dropProjectionCheckpoint(sessionId) {
   const home = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
   await rm(join(home, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`), { force: true })
     .catch(() => { /* a different storage layout keeps its own checkpoint */ })
+}
+
+/**
+ * Drop archive and pin ids that belong to no stored and no live conversation:
+ * the leftovers of a deletion whose live ghost ended with the previous process.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
+ * @param {() => boolean} stopped - whether the plugin unloaded meanwhile.
+ * @returns {Promise<void>} settles after every stale id was dropped or the plugin unloaded.
+ */
+async function pruneBookkeeping(ctx, stopped) {
+  let stored = new Set()
+  try {
+    const snapshots = await ctx.sessionPersistence.list()
+    stored = new Set(snapshots.map(entry => String(entry.header.id)))
+  } catch {
+    return
+  }
+  if (stopped()) return
+  const live = new Set(ctx.sessions.list().map(session => String(session.id)))
+  const archived = ctx.workspaceRegistry.archivedSessionIds.map(String)
+  for (const id of archived) {
+    if (stopped()) return
+    if (stored.has(id) || live.has(id)) continue
+    await ctx.workspaceRegistry.unarchiveSession(id).catch(() => {})
+  }
+  const pinned = ctx.workspaceRegistry.pinnedSessionIds.map(String)
+  for (const id of pinned) {
+    if (stopped()) return
+    if (stored.has(id) || live.has(id)) continue
+    await ctx.workspaceRegistry.unpinSession(id).catch(() => {})
+  }
 }
 
 /**
