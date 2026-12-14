@@ -81,7 +81,9 @@ export function apply(ctx) {
  * @returns {boolean} whether the request was rejected and already answered.
  */
 function rejectUntrusted(ctx, req, res) {
-  const connection = Reflect.get(ctx, 'connection')
+  // Cordis throws when an undeclared service is read as a property, so read
+  // the optional admission seam through the no-inject accessor instead.
+  const connection = typeof ctx.get === 'function' ? ctx.get('connection') : undefined
   const rejection = connection !== null
     && connection !== undefined
     && typeof connection.requestRejection === 'function'
