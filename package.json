@@ -1,6 +1,6 @@
 {
   "name": "dsh-archived-sessions-toolkit",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "description": "Browse archived DeepSeek Harness conversations and permanently delete a conversation from its session menu.",
   "license": "MIT",

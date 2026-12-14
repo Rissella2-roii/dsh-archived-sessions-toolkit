@@ -19,7 +19,7 @@ Browse archived DeepSeek Harness conversations and delete one permanently — st
 
 ## 安装 · Install
 
-- **插件市场**：在 DSH 的「插件」页搜索 `dsh-archived-sessions-toolkit`（上架后可用）。
+- **插件市场**：在 DSH 的「插件」页搜索 `dsh-archived-sessions-toolkit`。
 - **本地目录 / 压缩包**：解压本仓库（或 ZIP），在 DSH 里打开 **设置 → 插件 → 添加插件**，选择解压后的文件夹（其中含 `package.json`）。
 - **npm**（若已发布）：`dsh plugin add dsh-archived-sessions-toolkit`。
 
@@ -29,12 +29,12 @@ Browse archived DeepSeek Harness conversations and delete one permanently — st
 
 - **彻底删除不可恢复**，没有回收站或撤销。
 - **运行中的对话不能删除**：仍有回合、后台任务、子代理或定时提醒时会拒绝，请先停止。
-- 删除动作会先清掉该对话的归档状态；如果你在「已归档」列表里删错了对象，无法找回。
+- 删除后，该对话留下的归档/置顶标记会在下次启动时自动清理。
 - 插件只读写本机会话存储，不联网、不收集数据、不读取凭据。
 
 ## 实现 · How it works
 
-- **Host half**（`index.js`）：注册一条 HTTP 路由 `POST /plugins/dsh-archived-sessions-toolkit/delete`。它通过 `ctx.sessionPersistence.stat()` 拿到该对话的存储位置，校验目标目录里只有会话产物（日志 / 租约 / 迁移临时文件）后整目录删除，再清理 Workspace 记账（`detachSession`、`unarchiveSession`、`unpinSession`）、投影缓存，并发出 `api-session/removed`。
+- **Host half**（`index.js`）：注册一条 HTTP 路由 `POST /plugins/dsh-archived-sessions-toolkit/delete`。每条路由在入口先调用 `ctx.connection.requestRejection(req)`，由 DSH 宿主校验来源与浏览器会话，拒绝非同源或未认证请求（宿主不提供该能力时同样拒绝，不会放行）。随后通过 `ctx.sessionPersistence.stat()` 拿到该对话的存储位置，校验目标目录里只有会话产物（日志 / 租约 / 迁移临时文件）后整目录删除，再清理 Workspace 记账（`detachSession`、`unarchiveSession`、`unpinSession`）、投影缓存，并发出 `api-session/removed`。
 - **Client half**（`client.js`）：浏览器动态模块。用 `ctx.contextMenus` 加菜单项、`sidebar.footer.action` 加侧栏按钮、`shell.overlay` 放确认框与列表；自绘样式，不导入任何 Harness 客户端包。
 
 ## License

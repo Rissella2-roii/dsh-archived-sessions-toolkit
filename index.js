@@ -45,13 +45,17 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: `${ROUTE_BASE}/delete`,
-    handler: async (req, res) => { await handleDelete(ctx, tombstones, req, res) },
+    handler: async (req, res) => {
+      if (rejectUntrusted(ctx, req, res)) return
+      await handleDelete(ctx, tombstones, req, res)
+    },
   }), 'archived-sessions-manager: delete route')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: `${ROUTE_BASE}/state`,
     handler: async (req, res) => {
+      if (rejectUntrusted(ctx, req, res)) return
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         respond(res, 405, { ok: false, error: 'method-not-allowed', message: 'GET only' })
         return
@@ -65,6 +69,31 @@ export function apply(ctx) {
     void pruneBookkeeping(ctx, () => stopped)
     return () => { stopped = true }
   }, 'archived-sessions-manager: bookkeeping prune')
+}
+
+/**
+ * Apply the Host connection fence to one plugin route request. A page from
+ * another origin, or any request the DSH host has not admitted, must never be
+ * able to reach a deletion. Missing admission support fails closed.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
+ * @param {import('node:http').IncomingMessage} req - request.
+ * @param {import('node:http').ServerResponse} res - response.
+ * @returns {boolean} whether the request was rejected and already answered.
+ */
+function rejectUntrusted(ctx, req, res) {
+  const connection = Reflect.get(ctx, 'connection')
+  const rejection = connection !== null
+    && connection !== undefined
+    && typeof connection.requestRejection === 'function'
+    ? connection.requestRejection(req)
+    : 403
+  if (rejection === undefined) return false
+  respond(res, typeof rejection === 'number' ? rejection : 403, {
+    ok: false,
+    error: 'request-rejected',
+    message: 'request not admitted by the DSH host',
+  })
+  return true
 }
 
 /**
